@@ -182,7 +182,12 @@ def _pcfg_layout(trace_dict: dict, vocab=None) -> dict:
         raise ValueError(
             f"reference_tokens length {len(token_strings)} < n_content {n_content}"
         )
-    prompt_len = int(trace_dict.get("prompt_len") or n_visible)
+    layout_kind = str(meta.get("layout") or "lmeval")
+    if layout_kind == "train":
+        # Training layout: empty prompt, gen region = [prefix][suffix][<eos>][pad] from content pos 0.
+        prompt_len = int(trace_dict.get("prompt_len") or 0)
+    else:
+        prompt_len = int(trace_dict.get("prompt_len") or n_visible)
     gen_length = int(trace_dict.get("gen_length") or meta.get("gen_length") or 0)
     if gen_length <= 0:
         raise ValueError("trace missing gen_length")
@@ -196,13 +201,20 @@ def _pcfg_layout(trace_dict: dict, vocab=None) -> dict:
         "suffix_len": suffix_len,
         "meta": meta,
         "vocab": vocab,
+        "layout": layout_kind,
+        # content_pos = gen_pos + content_offset
+        "content_offset": 0 if layout_kind == "train" else n_visible,
     }
 
 
-def gen_to_content_pos(gen_pos: int, n_visible: int, n_content: int) -> int | None:
-    """Content index for a gen position, or None outside the content."""
-    content_pos = int(n_visible) + int(gen_pos)
-    if content_pos < 0 or content_pos >= int(n_content):
+def gen_to_content_pos(gen_pos: int, n_visible: int, n_content: int, *, offset: int | None = None) -> int | None:
+    """Content index for a gen position, or None outside the generated suffix.
+
+    ``offset`` is the content index of gen position 0: ``n_visible`` for the lm-eval layout
+    (default), 0 for the training layout. Visible-prefix positions are never generated.
+    """
+    content_pos = int(n_visible if offset is None else offset) + int(gen_pos)
+    if content_pos < int(n_visible) or content_pos >= int(n_content):
         return None
     return content_pos
 
@@ -289,7 +301,10 @@ def trace_oracle_nll(
     for _step, gen_pos, _tok in extract_unmask_events(
         trace_dict, trace_name=trace_name
     ):
-        content_pos = gen_to_content_pos(gen_pos, n_visible, n_content)
+        content_pos = gen_to_content_pos(
+            gen_pos, n_visible, n_content,
+            offset=0 if meta.get("layout") == "train" else n_visible,
+        )
         if content_pos is None:
             continue
         tid = tmap[tokens[content_pos]]
@@ -332,6 +347,34 @@ def _build_eval_style_input(
         attention[0, pl - nv : pl] = 1
     input_ids[0, pl : pl + gl] = vocab.mask_id
     attention[0, pl : pl + gl] = 1
+    return input_ids, attention
+
+
+def _build_train_style_input(
+    *,
+    token_strings: Sequence[str],
+    n_visible: int,
+    n_content: int,
+    prompt_len: int,
+    gen_length: int,
+    vocab,
+    device,
+):
+    """Training layout: [prefix][<mask> suffix][<eos>][<pad>...], pads not attended."""
+    import torch
+
+    _ensure_pcfg_path()
+    from pcfg_data import ARCH_LEN
+
+    ids = vocab.encode(list(token_strings[:n_content]))
+    seq_len = max(int(prompt_len) + int(gen_length), ARCH_LEN)
+    nv, nc = int(n_visible), int(n_content)
+    input_ids = torch.full((1, seq_len), vocab.pad_id, dtype=torch.long, device=device)
+    attention = torch.zeros((1, seq_len), dtype=torch.long, device=device)
+    input_ids[0, :nv] = torch.tensor(ids[:nv], dtype=torch.long, device=device)
+    input_ids[0, nv:nc] = vocab.mask_id
+    input_ids[0, nc] = vocab.eos_id
+    attention[0, : nc + 1] = 1
     return input_ids, attention
 
 
@@ -410,7 +453,8 @@ def _precompute_step_jobs(
 
         content_ids = vocab.encode(tokens)
         cpu = torch.device("cpu")
-        input_ids, attention = _build_eval_style_input(
+        build_input = _build_train_style_input if layout["layout"] == "train" else _build_eval_style_input
+        input_ids, attention = build_input(
             token_strings=tokens,
             n_visible=n_visible,
             n_content=n_content,
@@ -431,7 +475,7 @@ def _precompute_step_jobs(
     for step in sorted(events_by_step):
         content_events: list[tuple[int, int, int]] = []
         for gen_pos, sel_tok in events_by_step[step]:
-            cpos = gen_to_content_pos(gen_pos, n_visible, n_content)
+            cpos = gen_to_content_pos(gen_pos, n_visible, n_content, offset=layout["content_offset"])
             if cpos is None:
                 continue
             content_events.append((int(gen_pos), int(cpos), int(sel_tok)))
@@ -646,8 +690,18 @@ def _pcfg_metrics_for_step(
     jt_exact_max: Optional[int] = None,
     jt_markov_order: Optional[int] = None,
     jt_large_set: Optional[int] = None,
+    engine_to_model: Optional[np.ndarray] = None,
+    model_stoi: Optional[dict] = None,
 ) -> OracleStepMetrics:
-    """Mt, Jt, and the NLLs for one precomputed step."""
+    """Mt, Jt, and the NLLs for one precomputed step.
+
+    ``engine_to_model[k]`` is the model vocab id of engine terminal ``k``. q is
+    indexed by engine terminal, p by model id, so p is gathered into engine order
+    before the KL. p is not renormalised: model mass on tokens the grammar cannot
+    emit (pad/mask/eos, unused terminals) counts as prediction error.
+    """
+    if engine_to_model is None or model_stoi is None:
+        raise ValueError("engine_to_model and model_stoi are required to align q and p")
     q_batch = engine.marginals_batch(job.n_content, job.committed, job.S_content)
     jt = compute_jt(
         engine,
@@ -668,14 +722,12 @@ def _pcfg_metrics_for_step(
     for i, (gen_pos, cpos, sel_tok) in enumerate(job.content_events):
         model_pos = int(job.model_positions[i])
         q = q_batch.get(int(cpos), np.zeros(engine.V))
-        p = np.exp(logps[int(model_pos)])
-        if p.shape[0] != q.shape[0]:
-            p = p[: q.shape[0]]
-            p = p / max(float(p.sum()), EPS)
+        p = np.exp(logps[int(model_pos)])[engine_to_model]
         mt_kl = float(kl(q, p))
         ref_tid = int(job.tmap[job.tokens[cpos]])
         onll = -math.log(float(q[ref_tid]) + EPS)
-        mnll = float(model_nll_at_commit(logps, model_pos, int(sel_tok)))
+        # Replay is teacher-forced on the reference string, so score the reference token.
+        mnll = float(model_nll_at_commit(logps, model_pos, int(model_stoi[job.tokens[cpos]])))
         step_mt += mt_kl
         step_onll += onll
         step_mnll += mnll
@@ -727,6 +779,11 @@ def replay_oracle_mt_jt(
     jobs = _precompute_step_jobs(
         trace_dict, vocab, tmap=tmap, trace_name=trace_name
     )
+    tmap_full = jobs[0].tmap if jobs else tmap
+    engine_to_model = None
+    if tmap_full is not None:
+        engine_order = sorted(tmap_full, key=tmap_full.get)
+        engine_to_model = np.asarray([vocab.stoi[t] for t in engine_order], dtype=np.int64)
     if not jobs:
         return OracleSampleMetrics(
             Mt_total=0.0,
@@ -769,6 +826,8 @@ def replay_oracle_mt_jt(
                 jt_exact_max=k_exact,
                 jt_markov_order=m_order,
                 jt_large_set=large,
+                engine_to_model=engine_to_model,
+                model_stoi=vocab.stoi,
             )
         finally:
             pool.release(eng)
